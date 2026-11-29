@@ -14,8 +14,10 @@ CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 WM_PASTE = 0x0302
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
 INPUT_KEYBOARD = 1
 VK_CONTROL = 0x11
+VK_LCONTROL = 0xA2
 VK_V = 0x56
 SW_RESTORE = 9
 
@@ -95,6 +97,8 @@ user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetClassNameW.restype = ctypes.c_int
 user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
 user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.keybd_event.argtypes = [
     ctypes.c_ubyte,
     ctypes.c_ubyte,
@@ -200,11 +204,6 @@ def _clipboard_set(text: str, owner: int = 0) -> None:
     _clipboard_set_win32(text, owner)
 
 
-_WM_PASTE_CLASSES = frozenset(
-    {"edit", "richedit", "richedit20w", "richedit50w", "scintilla", "syslistview32"}
-)
-
-
 def _hwnd_valid(hwnd: int) -> bool:
     return bool(hwnd) and bool(user32.IsWindow(hwnd))
 
@@ -216,13 +215,6 @@ def _class_name(hwnd: int) -> str:
     if user32.GetClassNameW(hwnd, buf, 256) <= 0:
         return ""
     return buf.value.lower()
-
-
-def _supports_wm_paste(hwnd: int) -> bool:
-    name = _class_name(hwnd)
-    if not name:
-        return False
-    return any(name == c or name.startswith(c) for c in _WM_PASTE_CLASSES)
 
 
 def _restore_focus(hwnd: int, focus: int) -> int:
@@ -249,13 +241,29 @@ def _restore_focus(hwnd: int, focus: int) -> int:
     return target
 
 
-def _send_ctrl_v(hwnd: int = 0) -> bool:
-    def key(vk: int, up: bool = False) -> INPUT:
-        inp = INPUT()
-        inp.type = INPUT_KEYBOARD
-        inp.ki = KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if up else 0, 0, 0)
-        return inp
+def _scancode_input(vk: int, key_up: bool = False) -> INPUT:
+    """Физическая клавиша по скан-коду — иначе на русской раскладке уходит «м» вместо Ctrl+V."""
+    scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
+    flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if key_up else 0)
+    inp = INPUT()
+    inp.type = INPUT_KEYBOARD
+    inp.ki = KEYBDINPUT(0, scan, flags, 0, 0)
+    return inp
 
+
+def _send_ctrl_v_pynput() -> None:
+    from pynput.keyboard import Controller, Key, KeyCode
+
+    vk_v = KeyCode.from_vk(VK_V)
+    ctrl = Controller()
+    ctrl.press(Key.ctrl)
+    time.sleep(0.02)
+    ctrl.press(vk_v)
+    ctrl.release(vk_v)
+    ctrl.release(Key.ctrl)
+
+
+def _send_ctrl_v(hwnd: int = 0) -> bool:
     my_tid = kernel32.GetCurrentThreadId()
     fg_tid = 0
     attached = False
@@ -264,35 +272,35 @@ def _send_ctrl_v(hwnd: int = 0) -> bool:
         fg_tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if fg_tid and fg_tid != my_tid:
             attached = bool(user32.AttachThreadInput(my_tid, fg_tid, True))
+    pasted = False
     try:
-        events = (INPUT * 4)(
-            key(VK_CONTROL),
-            key(VK_V),
-            key(VK_V, True),
-            key(VK_CONTROL, True),
-        )
-        sent = user32.SendInput(4, events, ctypes.sizeof(INPUT))
-        if sent == 4:
-            return True
-        logger.warning("SendInput ctrl+v sent=%s err=%s", sent, ctypes.get_last_error())
-        user32.keybd_event(VK_CONTROL, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
-        user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-        return True
+        try:
+            ctrl_down = _scancode_input(VK_LCONTROL, False)
+            if user32.SendInput(1, ctypes.byref(ctrl_down), ctypes.sizeof(INPUT)) != 1:
+                raise RuntimeError("SendInput ctrl down failed")
+            time.sleep(0.025)
+            batch = (INPUT * 3)(
+                _scancode_input(VK_V, False),
+                _scancode_input(VK_V, True),
+                _scancode_input(VK_LCONTROL, True),
+            )
+            sent = user32.SendInput(3, batch, ctypes.sizeof(INPUT))
+            if sent == 3:
+                pasted = True
+            else:
+                logger.warning("SendInput paste sent=%s err=%s", sent, ctypes.get_last_error())
+        except Exception:
+            logger.exception("SendInput ctrl+v scancode")
+        if not pasted:
+            _send_ctrl_v_pynput()
+            pasted = True
+    except Exception:
+        logger.exception("pynput ctrl+v")
+        pasted = False
     finally:
         if attached and fg_tid:
             user32.AttachThreadInput(my_tid, fg_tid, False)
-
-
-def _try_wm_paste(target: int) -> None:
-    if not target or not _supports_wm_paste(target):
-        return
-    try:
-        user32.SendMessageW(target, WM_PASTE, 0, 0)
-        logger.debug("WM_PASTE class=%s hwnd=%s", _class_name(target), target)
-    except Exception:
-        logger.debug("WM_PASTE", exc_info=True)
+    return pasted
 
 
 def inject_text(
@@ -334,9 +342,7 @@ def inject_text(
         _class_name(paste_hwnd),
     )
     time.sleep(0.05)
-    # Для Chrome/Cursor и т.п. WM_PASTE не работает — обязателен Ctrl+V; для Edit — достаточно WM_PASTE.
-    if _supports_wm_paste(paste_hwnd):
-        _try_wm_paste(paste_hwnd)
-    else:
-        _send_ctrl_v(use_hwnd)
+    # Только Ctrl+V по физической клавише; WM_PASTE иногда вставляет одну букву при неверном hwnd.
+    if not _send_ctrl_v(use_hwnd):
+        raise RuntimeError("Не удалось симулировать Ctrl+V для вставки")
     time.sleep(0.06)
